@@ -35,6 +35,8 @@ def read_to_indelinfo(read, cigar, regionSeq, regionStart, read_reference_start,
                 'read':read.query_name,
                 'chrom':'',
                 'pos':None,
+                'chrom2':'',
+                'pos2':None,
                 'whichread': 'r1' if read.is_read1 else 'r2',
                 'strands': '',
                 'ref':'',
@@ -48,31 +50,29 @@ def read_to_indelinfo(read, cigar, regionSeq, regionStart, read_reference_start,
                 'rt_tmplt_pos':'',
                 'classification':''}
 
+    # theres one event, so record the coordinates
+    indelinfo['chrom'] = read.reference_name
+    indelinfo['chrom2'] = read.next_reference_name if read.next_reference_id != -1 else ''
+    indelinfo['strands'] = "++" if read.is_reverse is False else "--"
+    indelinfo['pos'] = read_reference_start-1
+    indelinfo['pos2'] = read.next_reference_start-1 if read.next_reference_id != -1 else ''
+
     # If there's only one cigar operation left, it's an insertion or deletion
     if len(cigar) == 1:
-        # theres one event, so record the coordinates
-        indelinfo['chrom'] = read.reference_name
-        indelinfo['strands'] = "++" if read.is_reverse is False else "--"
-
         # if insertion
         if cigar[0][0] == 1:           
-            indelinfo['pos'] = read_reference_start-1
             indelinfo['ref'] = regionSeq[read_reference_start-regionStart-1:read_reference_start-regionStart] #fasta.fetch(chr,read_reference_start-1-1,read_reference_start-1) # 0 based and position before the isertion
             indelinfo['alt'] = read.query_sequence[read_query_start-1:read_query_start+cigar[0][1]]
             indelinfo['type'] = 'INDEL'
         
         # if deletion
         elif cigar[0][0] == 2 or cigar[0][0] == 3:
-            indelinfo['pos'] = read_reference_start-1
             indelinfo['ref'] = regionSeq[read_reference_start-regionStart-1:read_reference_start-regionStart + cigar[0][1]] #fasta.fetch(chr,read_reference_start-1,read_reference_start+cigar[0][1])
             indelinfo['alt'] = indelinfo['ref'][0]
             indelinfo['type'] = 'INDEL'
 
     # if its a complex indel
     else:
-        indelinfo['chrom'] = read.reference_name
-        indelinfo['pos'] = read_reference_start-1
-        indelinfo['strands'] = "++" if read.is_reverse is False else "--"
         indelinfo['type'] = 'INDEL'
 
         # iterate through cigar and get indels

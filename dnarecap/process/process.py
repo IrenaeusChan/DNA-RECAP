@@ -2,8 +2,9 @@ from __future__ import division
 from clint.textui import indent
 from tqdm import tqdm
 import pysam
-import os, sys, gzip
+import sys
 import multiprocessing as mp
+from itertools import starmap
 import pandas as pd
 
 import dnarecap.utils.logger as log
@@ -22,13 +23,17 @@ def create_variant_key(row):
         return f"{row['chrom']}:{row['pos']}:{row['ref']}:{row['alt']}:{row['counts']}:{row['control_alt_counts']}:{row['Distance']}:{row['mh_length']}:{row['classification']}"
 
 # Adapted from Dr. Dave Spencer
-def process_regions(bam_file, fasta, source, chrom, start, end, pam_site, pam_sequence, hr_mutation, window, distance, minreads, maxcontrol, verbose=False):
+def process_regions(bam_file, fasta, source, chrom, start, end, pam_site,
+                    window, distance, skip_bnd, verbose=False):
     """
     Process a BAM file to identify INDELs/BNDs within a specified genomic interval.
     """
-    log.logit(f"Processing interval {chrom}:{start-window}-{end+window}")
+    fetch_start = max(0, start - window)
+    fetch_end = end + window
+    log.logit(f"Processing interval {chrom}:{fetch_start}-{fetch_end}")
     # Open BAM files
-    bam = pysam.AlignmentFile(bam_file, "rc", reference_filename=fasta)
+    bam_mode = 'rc' if str(bam_file).lower().endswith('.cram') else 'rb'
+    bam = pysam.AlignmentFile(bam_file, bam_mode, reference_filename=fasta)
     # Open fasta file
     ref_fasta = pysam.FastaFile(fasta)
 
@@ -46,24 +51,29 @@ def process_regions(bam_file, fasta, source, chrom, start, end, pam_site, pam_se
     regionEnd = min(end + svDistanceThreshold, ref_fasta.get_reference_length(chrom))
     regionSeq = ref_fasta.fetch(chrom,regionStart-1,regionEnd)
 
-    # Get reads that align within window of start and end
-    all_reads = list(bam.fetch(chrom, start-window, end+window))
-    # skip if not primary alignment or a duplicate or alignment doesnt overlap start,end
-    valid_reads = [read for read in all_reads if not (
-        read.is_mapped is False or read.is_duplicate is True or 
-        read.is_secondary is True or read.is_supplementary is True or 
-        read.mapping_quality == 0)]
-    
+    sample_metrics = {
+        'sample_window_read_records': 0,
+        'sample_primary_read_records': 0,
+        'sample_usable_read_records': 0,
+    }
+    sample_primary_names = set()
+    sample_usable_names = set()
+
     with indent(4, quote=" >"):
-        for read in tqdm(valid_reads):#, desc=f"Processing read in {read.query_name}", disable=not verbose, leave=False):
-            # Get cigar information
-            cigar = read.cigartuples # get cigar info
-            mate_cigar = tools.make_cigar_tuples(read.get_tag('MC')) if read.has_tag('MC') else None
+        for read in tqdm(bam.fetch(chrom, fetch_start, fetch_end)):
+            sample_metrics['sample_window_read_records'] += 1
+            if not tools._is_primary_read(read):
+                continue
+            sample_metrics['sample_primary_read_records'] += 1
+            sample_primary_names.add(read.query_name)
+            cigar = read.cigartuples
 
             # Quality filter: Get mismatches from NM tag and subtract deleted/skipped bases from cigar and skip if too many mismatches
             if read.has_tag('NM') and int(read.get_tag('NM')) > maxNM:
                 if (int(read.get_tag('NM')) - sum([x[1] for x in cigar if x[0] == 2 or x[0]==3])) > maxNM:
                     continue
+            sample_metrics['sample_usable_read_records'] += 1
+            sample_usable_names.add(read.query_name)
             
             # Define read defaults
             read_strand = "+" if read.is_reverse is False else "-"
@@ -72,9 +82,6 @@ def process_regions(bam_file, fasta, source, chrom, start, end, pam_site, pam_se
             # This is the start of the current read of interest
             read_reference_start = read.reference_start + 1
             read_reference_end = read.reference_end
-            # This is the start of the mate read of interest
-            read_next_reference_start = read.next_reference_start + 1
-            read_next_reference_end = None if mate_cigar is None else read_next_reference_start + sum([x[1] for x in mate_cigar if x[0] == 0 or x[0] == 2 or x[0] == 3])
             read_query_start = 0
             read_query_end = len(read.query_sequence)
             
@@ -95,64 +102,48 @@ def process_regions(bam_file, fasta, source, chrom, start, end, pam_site, pam_se
 
             # There are multiple cigar operations bookened by matches, then process an indel                
             if len(cigar) > 1:
-                if read.query_name == "consensus_read_CATGGTCGC_2_40174777_2_40175108_1":
-                    print(f"Processing INDEL read {read.query_name} with cigar {cigar}")
                 cigar, read_reference_start, read_reference_end, read_query_start, read_query_end = indels.trim_cigar_ends(cigar, read_reference_start, read_reference_end, read_query_start, read_query_end)
                 # Initialize indelinfo and bndinfo
                 indelinfo = indels.read_to_indelinfo(read, cigar, regionSeq, regionStart, read_reference_start, read_query_start, verbose)
                 indel_records.append(indelinfo)
             # If the read has a supplementary alignment and soft clipping, process as BND
-            elif read.has_tag('SA') is True and (leftSoftClip > 0 or rightSoftClip > 0):
+            elif skip_bnd is False and read.has_tag('SA') is True and (leftSoftClip > 0 or rightSoftClip > 0):
                 bndinfo = bnds.read_to_bndinfo(read, read_strand, start, end, read_reference_start, read_reference_end, leftSoftClip, rightSoftClip, ref_fasta, maxNM, svDistanceThreshold, minSecMapQual, verbose)
                 if bndinfo is not None:
                     bnd_records.append(bndinfo)
                 else:
-                    log.logit(f"Read {read.query_name} has SA tag but did not meet criteria for BND, skipping")
+                    if verbose: 
+                        log.logit(f"Read {read.query_name} has SA tag but did not meet criteria for BND, skipping")
             # If no indels but read overlaps region, mark as REF, these are reads without indication of "damage"
             # However, we still need to grab the ref and alt sequence for the read, so we can explore the sequence context of the read and see if there are any microhomology or other features that may be relevant to the read
-            elif read_reference_start < end and read_reference_end > start:     
-                # start here represents the PAM site position -1           
-                hr_template_check_seq = read.query_sequence[read_query_start + (start+1 - read_reference_start):read_query_start + (start+1 - read_reference_start) + 3]
-                if hr_template_check_seq == hr_mutation[0]:    # PAM Site should be for example AGG, but we mutate it to be TTT, if the read has the TTT, then we know it is a read that has been repaired with the HR template
-                    indelinfo = {'source':'',
-                        'read': read.query_name,
-                        'chrom': chrom,
-                        'pos': start,
-                        'whichread': 'r1' if read.is_read1 else 'r2',
-                        'strands': read_strand,
-                        'ref':pam_sequence[0],
-                        'alt':hr_template_check_seq,
-                        'type':'HR',
-                        'mh':'',
-                        'mh_length': 0,
-                        'lft_tmplt':'',
-                        'rt_tmplt':'',
-                        'classification':''}
-                    indel_records.append(indelinfo)
-                else:                    
-                    indelinfo = {'source':'',
-                        'read': read.query_name,
-                        'chrom': chrom,
-                        'pos': start,
-                        'whichread': 'r1' if read.is_read1 else 'r2',
-                        'strands': '',
-                        'ref':'.',
-                        'alt':'.',
-                        'type':'REF',
-                        'mh':'',
-                        'mh_length': 0,
-                        'lft_tmplt':'',
-                        'rt_tmplt':'',
-                        'classification':''}
-                    indel_records.append(indelinfo)
+            elif read_reference_start < end and read_reference_end > start:
+                indelinfo = {'source':'',
+                    'read': read.query_name,
+                    'chrom': chrom,
+                    'pos': start,
+                    'chrom2': read.next_reference_name if read.next_reference_id != -1 else '',
+                    'pos2': read.next_reference_start-1 if read.next_reference_id != -1 else pd.NA,
+                    'whichread': 'r1' if read.is_read1 else 'r2',
+                    'strands': '',
+                    'ref':'.',
+                    'alt':'.',
+                    'type':'REF',
+                    'mh':'',
+                    'mh_length': 0,
+                    'lft_tmplt':'',
+                    'rt_tmplt':'',
+                    'classification':''}
+                indel_records.append(indelinfo)
             else:
                 continue
 
-    indels_df = pd.DataFrame(indel_records)
+    indels_df = pd.DataFrame.from_records(indel_records, columns=[
+        'read', 'chrom', 'pos', 'strands', 'ref', 'alt', 'type', 'mh',
+    ])
     bnds_df = pd.DataFrame(bnd_records)
 
     log.logit(f"Summarizing INDELs from reads")
-    if verbose: log.logit(f"Total reads processed in region: {len(indels_df)}")
+    if verbose: log.logit(f"Total reads processed INDELs in region: {len(indels_df)}")
     # Getting unique indels and their counts
     # Sorting and ONLY keeping the first occurrence of each read
     indels_df = indels_df.sort_values(by=['read','chrom','pos','strands','ref','alt','type','mh'],key=lambda col: col != '',ascending=False).groupby('read').first().reset_index()
@@ -165,10 +156,14 @@ def process_regions(bam_file, fasta, source, chrom, start, end, pam_site, pam_se
     indels_df['pos'] = indels_df['pos'].astype(pd.Int64Dtype())
     # Adding distance from cut site
     indels_df['Positions'] = [pam_site] * len(indels_df)
-    indels_df['Distance'] = indels_df.apply(lambda r: min([abs(r['pos'] - x) for x in r['Positions']] + [abs(r['pos'] + len(r['ref']) - 1 - x) for x in r['Positions']] ) if r['pos'] is not pd.NA else pd.NA,axis=1)
+    indels_df['Distance'] = [
+        min(min(abs(pos - anchor), abs(pos + len(ref) - 1 - anchor)) for anchor in pam_site)
+        if pd.notna(pos) else pd.NA
+        for pos, ref in zip(indels_df['pos'], indels_df['ref'])
+    ]
     indels_df['source'] = [source] * len(indels_df)
 
-    # For consistency with BNDs, add chrom2 and pos2 columns with empty values
+    # For consistency with BNDs, add chrom2 and pos2 columns with empty values (These are removed in the sorting step, but we need them for the final output)
     indels_df['chrom2'] = ''
     indels_df['pos2'] = pd.NA
     
@@ -178,7 +173,14 @@ def process_regions(bam_file, fasta, source, chrom, start, end, pam_site, pam_se
         # Sorting and ONLY keeping the first occurrence of each read
         bnds_df = bnds_df.sort_values(by=['read','chrom','pos','chrom2','pos2','strands','type','mh'],key=lambda col: col != '',ascending=False).groupby('read').first().reset_index()
         # Count how many times each UNIQUE INDEL occurs
-        bnds_df = bnds_df.groupby(['read','chrom','pos','chrom2','pos2','strands','type','mh'],dropna=False).size().reset_index(name='counts')
+        bnd_columns = [
+            'read', 'chrom', 'pos', 'chrom2', 'pos2', 'strands', 'type', 'mh',
+        ]
+        bnd_columns.extend(
+            column for column in ('primary_clip_side', 'primary_boundary')
+            if column in bnds_df.columns
+        )
+        bnds_df = bnds_df.groupby(bnd_columns, dropna=False).size().reset_index(name='counts')
         # Sorting by chrom, pos for easier viewing
         bnds_df = bnds_df.sort_values(by=['chrom','pos']).reset_index()
     
@@ -202,71 +204,80 @@ def process_regions(bam_file, fasta, source, chrom, start, end, pam_site, pam_se
     bam.close()
     ref_fasta.close()
 
-    # Combine indels and bnds
-    if len(bnds_df) == 0:
-        combined = indels_df
-    else:
-        combined = pd.concat([indels_df, bnds_df], ignore_index=True, sort=False)
+    combined = pd.concat([indels_df, bnds_df], ignore_index=True, sort=False)
 
-    log.logit(f"Found {len(combined[combined['type'] == 'HR'])} HR calls")
+    sample_metrics['sample_primary_molecules'] = len(sample_primary_names)
+    sample_metrics['sample_usable_molecules'] = len(sample_usable_names)
+    for metric, value in sample_metrics.items():
+        combined[metric] = value
+
     log.logit(f"Found {len(combined[combined['type'] == 'REF'])} REF calls")
     log.logit(f"Found {len(combined[combined['type'] == 'INDEL'])} INDELs")
     log.logit(f"Found {len(combined[combined['type'] == 'BND'])} BNDs")
+    combined.attrs['sample_metrics'] = sample_metrics
     return combined
 
-def process_breaks(bam_file, control_bam_file, merged_df, fasta, window, distance, minreads, maxcontrol, threads, verbose, outfile):
-    results = []
+def process_breaks(bam_file, control_bam_file, merged_df, fasta, window,
+                   control_batch_size, bnd_partner_slop,
+                   distance,
+                   minreads, maxcontrol, skip_control, bnd_threshold,
+                   skip_bnd, threads, verbose, outfile):
+    regions = list(merged_df.itertuples(index=False))
+    sources = [
+        ';'.join(row.guide_name) if isinstance(row.guide_name, list) else row.guide_name
+        for row in regions
+    ]
+    sample_args = [
+        (bam_file, fasta, source, row.Chromosome, row.Start, row.End, row.pam_site,
+         window, distance, skip_bnd, verbose)
+        for row, source in zip(regions, sources)
+    ]
     if threads == 1:
-        # Single-threaded processing
-        for index, row in merged_df.iterrows():
-            guide_name = ';'.join(row['guide_name']) if isinstance(row['guide_name'], list) else row['guide_name']
-            result = process_regions(bam_file, fasta, guide_name, row['Chromosome'], row['Start'], row['End'], row['pam_site'], row['PAM'], row['HR_mutation'], window, distance, minreads, maxcontrol, verbose)
-            results.append(result)
+        results = list(starmap(process_regions, sample_args))
     else:
-        # Set up multiprocessing pool, if threads > 1
-        # Ideally, each process will handle one region from merged_df
         with mp.Pool(processes=threads) as pool:
-            # Combine guide names in list comprehension too
-            results = pool.starmap(process_regions, [
-                (bam_file, fasta, 
-                 ';'.join(row['guide_name']) if isinstance(row['guide_name'], list) else row['guide_name'], 
-                 row['Chromosome'], row['Start'], row['End'], row['pam_site'], row['PAM'], row['HR_mutation'],
-                 window, distance, minreads, maxcontrol, verbose) 
-                for index, row in merged_df.iterrows()
-            ])
+            results = pool.starmap(process_regions, sample_args)
 
-    # Combine results from all processes
-    breaks = pd.concat(results, ignore_index=True)
-    breaks['control_alt_counts'] = 0
-    breaks['control_total_counts'] = 0
-    # Now we need to get control counts for each INDEL/BND, let's split this by source to speed it up
-    results = []
-    if threads == 1:
-        for index, row in merged_df.iterrows():
-            # Combine guide names here too for filtering
-            guide_name = ';'.join(row['guide_name']) if isinstance(row['guide_name'], list) else row['guide_name']
-            result = tools.add_normal_counts(breaks[breaks['source'] == guide_name], control_bam_file, fasta,
-                row['Chromosome'], row['Start'], row['End'], 
-                window, verbose)
-            results.append(result)
+    region_metrics_by_source = {
+        source: result.attrs['sample_metrics'].copy()
+        for source, result in zip(sources, results)
+    }
+    if not skip_control and control_bam_file is not None:
+        control_args = (
+            (calls, control_bam_file, fasta, row.Chromosome, row.Start, row.End,
+             window, bnd_threshold, verbose, control_batch_size, bnd_partner_slop)
+            for row, calls in zip(regions, results)
+        )
+        if threads == 1:
+            results = list(starmap(tools.add_normal_counts, control_args))
+        else:
+            with mp.Pool(processes=threads) as pool:
+                results = pool.starmap(tools.add_normal_counts, control_args)
+        for source, result in zip(sources, results):
+            region_metrics_by_source[source].update(result.attrs['control_metrics'])
     else:
-        with mp.Pool(processes=threads) as pool:
-            # Combine guide names in multiprocessing too
-            results = pool.starmap(tools.add_normal_counts, [
-                (breaks[breaks['source'] == (';'.join(row['guide_name']) if isinstance(row['guide_name'], list) else row['guide_name'])], 
-                control_bam_file, fasta, 
-                row['Chromosome'], row['Start'], row['End'],
-                window, verbose) 
-                for index, row in merged_df.iterrows()
-            ])
+        log.logit("Skipping control counts because --skip_control is set or the control file is absent")
+
     breaks = pd.concat(results, ignore_index=True)
+    for column in ('control_alt_counts', *tools.CONTROL_METRIC_COLUMNS):
+        if column not in breaks.columns:
+            breaks[column] = 0
 
     log.logit(f"Applying filters: minreads={minreads}, maxcontrol={maxcontrol}, distance={distance}")
     # Apply filters step by step (preserve REF calls with ref=='.')
     breaks = breaks[(breaks['counts'] >= minreads) | (breaks['ref']=='.')]
+    if verbose: 
+        log.logit(f"After minreads filter: {len(breaks)} variants remain")
+        log.logit(f"Breakdown by type: {breaks['type'].value_counts().to_dict()}")
     breaks = breaks[(breaks['control_alt_counts'] <= maxcontrol) | (breaks['ref']=='.')]
+    if verbose:
+        log.logit(f"After maxcontrol filter: {len(breaks)} variants remain")
+        log.logit(f"Breakdown by type: {breaks['type'].value_counts().to_dict()}")
     breaks = breaks[(breaks['Distance'] <= distance) | (breaks['ref']=='.')]
-    breaks = breaks[~breaks['alt'].str.contains('N')]
+    if verbose:
+        log.logit(f"After distance filter: {len(breaks)} variants remain")
+        log.logit(f"Breakdown by type: {breaks['type'].value_counts().to_dict()}")
+    breaks = breaks[~breaks['alt'].astype('string').str.contains('N', na=False)]
 
     breaks = scarmapper.run_scarmapper(breaks, fasta)
     
@@ -274,32 +285,51 @@ def process_breaks(bam_file, control_bam_file, merged_df, fasta, window, distanc
     breaks['mh_length'] = breaks['mh'].apply(lambda x: len(x) if x != '' else 0)
     
     # Create Key
-    breaks['key'] = breaks.apply(create_variant_key, axis=1)
+    breaks['key'] = [create_variant_key(row) for _, row in breaks.iterrows()]
 
     log.logit(f"Found {len(breaks[(breaks['type'] == 'REF')])} REF calls after filtering")
     log.logit(f"Found {len(breaks[(breaks['type'] == 'INDEL')])} INDELs after filtering")
     log.logit(f"Found {len(breaks[(breaks['type'] == 'BND')])} BNDs after filtering")
 
-    breaks_out = breaks[['read','source','chrom','pos','ref','alt','chrom2','pos2','strands','type','indel_type','counts','control_total_counts','control_alt_counts','Distance','classification','mh','mh_length','lft_tmplt','rt_tmplt','lft_tmplt_pos','rt_tmplt_pos','key']]
+    for column in (
+        'sample_window_read_records', 'sample_primary_read_records',
+        'sample_primary_molecules', 'sample_usable_read_records',
+        'sample_usable_molecules',
+    ):
+        if column not in breaks.columns:
+            breaks[column] = pd.NA
+
+    breaks_out = breaks[['read','source','chrom','pos','ref','alt','chrom2','pos2','strands','type','indel_type','counts','control_total_counts','control_alt_counts',
+                         'sample_window_read_records','sample_primary_read_records','sample_primary_molecules','sample_usable_read_records','sample_usable_molecules',
+                         'control_window_read_records','control_primary_read_records','control_primary_molecules','control_usable_read_records','control_usable_molecules','control_alt_molecule_count','control_interval_start','control_interval_end','control_flank',
+                         'Distance','classification','mh','mh_length','lft_tmplt','rt_tmplt','lft_tmplt_pos','rt_tmplt_pos','key']]
 
     log.logit(f"Writing final INDELs/BNDs to {outfile}")
     breaks_out.to_csv(outfile, sep='\t', index=False)
 
+    # The final filters can remove every event in a guide.  Keep its pre-filter
+    # region denominators attached for summary reporting even in that case.
+    breaks.attrs['region_metrics_by_source'] = region_metrics_by_source
     return breaks
+
+def _allele_counts(variant, sample_index, allele_index):
+    if sample_index is None:
+        return 0, 0
+    depths = variant.samples[sample_index].get('AD') or ()
+    total = sum(depth for depth in depths if depth is not None)
+    alternate = (depths[allele_index] or 0) if allele_index < len(depths) else 0
+    return alternate, total
+
 
 def process_vcf(vcf_file, sample_name, has_control, control_sample_name, fasta, chromosome, minreads, maxcontrol, ignore_filters, threads, verbose, outfile):
     log.logit(f"Reading VCF file {vcf_file}")
     # Read in VCF file
     input_vcf = pysam.VariantFile(vcf_file)
-    # Check if VCF is indexed
-    vcf_path = os.path.abspath(vcf_file)
-    if not os.path.exists(vcf_path + ".tbi"):
-        log.logit(f"WARNING: VCF file {vcf_file} is not indexed. We will index the VCF file.", color = "yellow")
-        pysam.tabix_index(vcf_file, force=True, seq_col=0, start_col=1, end_col=1, preset="vcf", keep_original=True)
-    if chromosome is not None:
-        variants = input_vcf.fetch(chromosome)
-    else:
-        variants = input_vcf.fetch()              # This will have all the variants
+    if chromosome is not None and chromosome not in input_vcf.header.contigs:
+        raise ValueError(f"Chromosome {chromosome} is absent from the VCF header.")
+    variants = input_vcf.fetch(chromosome) if chromosome is not None and input_vcf.index is not None else (
+        variant for variant in input_vcf if chromosome is None or variant.chrom == chromosome
+    )
 
     num_samples = len(input_vcf.header.samples)
 
@@ -331,45 +361,36 @@ def process_vcf(vcf_file, sample_name, has_control, control_sample_name, fasta, 
     if not has_control:
         control_sample_index = None
 
-    if sample_name not in input_vcf.header.samples:
-        log.logit(f"ERROR: Sample name {sample_name} not found in VCF file {vcf_file}. Please check your VCF file and try again.", color = "red")
-        sys.exit(1)
-    else:
-        sample_index = sample_names.index(sample_name)
+    if sample_name is None:
+        candidates = [name for i, name in enumerate(sample_names) if i != control_sample_index]
+        if len(candidates) == 1:
+            sample_name = candidates[0]
+        elif candidates:
+            raise ValueError(f"Select a sample with -s. Available samples: {', '.join(candidates)}.")
+        elif minreads > 0:
+            raise ValueError("This VCF has no sample columns. Use -m 0 to annotate without read counts.")
+    if sample_name is not None and sample_name not in sample_names:
+        raise ValueError(f"Sample {sample_name} is absent from the VCF header.")
+    sample_index = sample_names.index(sample_name) if sample_name is not None else None
+    if sample_index is not None and sample_index == control_sample_index:
+        raise ValueError("Select different sample and control columns.")
 
     variant_records = []
 
     log.logit(f"Processing VCF file {vcf_file} for sample {sample_name} with control sample {control_sample_name if has_control else 'N/A'}")
     for variant in variants:
-        key = f"{variant.chrom}:{variant.pos}:{variant.ref}:{variant.alts[0]}"
-        # If --ignore_filters flag is set, ignore filters and process all variants. If not set, only process variants that PASS filters (i.e. FILTER column is 'PASS')
-        # Ideally this should always be FALSE because we only want to process variants that PASS filters, but we are adding this flag in case there are some cases where users want to process all variants regardless of filters
-        if ignore_filters is False and 'PASS' not in variant.filter.keys():
+        if not ignore_filters and 'PASS' not in variant.filter.keys():
             continue
-        # Note: For multiallelics, either the user processes them beforehand, or we will just take the first alt allele
-        for alt in variant.alts:
-            if len(variant.ref) == 1 and len(alt) == 1:
-                var_type = 'SNP'
+        for allele_index, alt in enumerate(variant.alts or (), start=1):
+            if not set(variant.ref + alt) <= set('ACGTNacgtn') or (len(variant.ref) == len(alt) == 1):
                 continue
-            else:
-                var_type = 'INDEL'
 
-            # Get control counts if control_sample_index is not None
-            if control_sample_index is not None:
-                control_sample = variant.samples[control_sample_index]
-                control_alt_counts = control_sample.get('AD')[1] if control_sample.get('AD') is not None else 0
-                control_total_counts = sum(control_sample.get('AD')) if control_sample.get('AD') is not None else 0
-            else:
-                control_alt_counts = 0
-                control_total_counts = 0
-
-            if sample_index is not None:
-                sample = variant.samples[sample_index]
-                sample_alt_counts = sample.get('AD')[1] if sample.get('AD') is not None else 0
-                sample_total_counts = sum(sample.get('AD')) if sample.get('AD') is not None else 0
-            else:
-                sample_alt_counts = 0
-                sample_total_counts = 0
+            sample_alt_counts, sample_total_counts = _allele_counts(
+                variant, sample_index, allele_index
+            )
+            control_alt_counts, control_total_counts = _allele_counts(
+                variant, control_sample_index, allele_index
+            )
 
             if minreads is not None and sample_alt_counts < minreads:
                 continue
@@ -383,7 +404,7 @@ def process_vcf(vcf_file, sample_name, has_control, control_sample_name, fasta, 
                 'pos': variant.pos,
                 'ref': variant.ref,
                 'alt': alt,
-                'type': var_type,
+                'type': 'INDEL',
                 'indel_type': '',
                 'sample_alt_counts': sample_alt_counts,
                 'sample_total_counts': sample_total_counts,
@@ -401,12 +422,17 @@ def process_vcf(vcf_file, sample_name, has_control, control_sample_name, fasta, 
             variant_records.append(variant_data)
     input_vcf.close()
 
-    variants_df = pd.DataFrame(variant_records)
+    variants_df = pd.DataFrame.from_records(variant_records, columns=[
+        'variant', 'source', 'chrom', 'pos', 'ref', 'alt', 'type', 'indel_type',
+        'sample_alt_counts', 'sample_total_counts', 'control_alt_counts',
+        'control_total_counts', 'classification', 'mh', 'mh_length', 'lft_tmplt',
+        'rt_tmplt', 'lft_tmplt_pos', 'rt_tmplt_pos',
+    ])
     
     log.logit(f"Annotating variants with microhomology and classification using ScarMapper")
     df_with_scars = scarmapper.run_scarmapper(variants_df, fasta)
     df_with_scars['mh_length'] = df_with_scars['mh'].apply(lambda x: len(x) if x != '' else 0)
-    df_with_scars['key'] = df_with_scars.apply(lambda row: f"{row['variant']}:{row['classification']}", axis=1)
+    df_with_scars['key'] = df_with_scars['variant'] + ':' + df_with_scars['classification']
     df_with_scars.to_csv(outfile, sep='\t', index=False)
     
     log.logit(f"Annotating original VCF file {vcf_file} with microhomology and classification information from ScarMapper")
@@ -415,25 +441,11 @@ def process_vcf(vcf_file, sample_name, has_control, control_sample_name, fasta, 
     return df_with_scars
 
 def process_csv(csv_file, fasta, chromosome, threads, verbose, outfile):
-    # Check to see if the file is gzipped
-    log.logit(f"Reading CSV file {csv_file}")
-    if csv_file.endswith('.gz'):
-        with gzip.open(csv_file, 'rt') as f:
-            # Check to see if it is CSV or TSV first
-            if csv_file.endswith('.tsv.gz'):
-                df = pd.read_csv(f, sep='\t')
-            else:
-                df = pd.read_csv(f)
-    else:
-        # Check to see if it is CSV or TSV first
-        if csv_file.endswith('.tsv'):
-            df = pd.read_csv(csv_file, sep='\t')
-        else:
-            df = pd.read_csv(csv_file)
+    log.logit(f"Reading variant table {csv_file}")
+    df = tools.read_variant_table(csv_file)
     # Check if required columns are present
     required_columns = {'chrom', 'pos', 'ref', 'alt'}
     # Normalize column names to lowercase for case-insensitive comparison
-    original_header = set(df.columns)
     df.columns = df.columns.str.lower()
     available_columns = set(df.columns.str.lower())
     if not required_columns.issubset(available_columns):
@@ -447,21 +459,20 @@ def process_csv(csv_file, fasta, chromosome, threads, verbose, outfile):
 
     # Identify the type of variant (REF or INDEL) based on the ref and alt columns, if type column is not already present
     if 'type' not in df.columns:
-        df['type'] = df.apply(lambda row: tools.classify_variant_type(row['ref'], row['alt']), axis=1)
+        df['type'] = [tools.classify_variant_type(ref, alt) for ref, alt in zip(df['ref'], df['alt'])]
 
     log.logit(f"Annotating variants with microhomology and classification using ScarMapper")
-    results = []
-    if threads == 1:
+    if threads == 1 or df.empty:
         df_with_scars = scarmapper.run_scarmapper(df, fasta)
-        df_with_scars['mh_length'] = df_with_scars['mh'].apply(lambda x: len(x) if pd.notna(x) and x != '' else 0)
     else:
-        # For multithreading, we will split the dataframe into chromosome chunks and run scarmapper on each chunk in parallel, then combine the results
-        chroms = df['chrom'].unique()
-        chrom_dfs = [df[df['chrom'] == chrom] for chrom in chroms]
         with mp.Pool(processes=threads) as pool:
-            results = pool.starmap(scarmapper.run_scarmapper, [(chrom_df, fasta) for chrom_df in chrom_dfs])
+            results = pool.starmap(scarmapper.run_scarmapper, [
+                (group, fasta) for _, group in df.groupby('chrom', sort=False)
+            ])
         df_with_scars = pd.concat(results, ignore_index=True)
-        df_with_scars['mh_length'] = df_with_scars['mh'].apply(lambda x: len(x) if pd.notna(x) and x != '' else 0) 
+    df_with_scars['mh_length'] = df_with_scars['mh'].apply(
+        lambda value: len(value) if pd.notna(value) else 0
+    )
 
     log.logit(f"Annotating original CSV file {csv_file} with microhomology and classification information from ScarMapper")
     tools.annotate_csv_with_scars(csv_file, df_with_scars, chromosome, outfile)

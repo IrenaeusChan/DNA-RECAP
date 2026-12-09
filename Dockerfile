@@ -4,7 +4,6 @@ MAINTAINER "Irenaeus Chan <chani@wustl.edu>"
 # Volumes
 VOLUME /build
 
-ARG TAG=v0.0.1
 ARG PYTHON_VERSION=3.12.6
 
 # Install system dependencies
@@ -45,4 +44,9 @@ RUN pip install --no-cache-dir \
     click \
     pyranges
 
-RUN pip install --upgrade git+https://github.com/IrenaeusChan/DNA-RECAP.git
+WORKDIR /opt/dna-recap
+COPY pyproject.toml setup.py setup.cfg README.md LICENSE MANIFEST.in ./
+COPY examples/guides.chr1.csv examples/prepare_variant_examples.py ./examples/
+COPY dnarecap ./dnarecap
+RUN pip install --no-cache-dir .
+WORKDIR /build

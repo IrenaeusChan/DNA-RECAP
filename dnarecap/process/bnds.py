@@ -182,6 +182,14 @@ def read_to_bndinfo(read, read_strand, start, end, read_reference_start, read_re
             log.logit(f"ERROR: No proper soft clip orientation found: {read.query_name}: {str(read)}", color="red")
             return None
 
+        # Keep the primary CIGAR boundary for realignment. The reported
+        # position can include a one-base adjustment during soft-clip processing.
+        primary_clip_side = 'left' if leftSoftClip > rightSoftClip else 'right'
+        bndinfo['primary_clip_side'] = primary_clip_side
+        bndinfo['primary_boundary'] = (
+            read.reference_start if primary_clip_side == 'left' else read.reference_end
+        )
+
         if verbose:
             log.logit(f"Processing: {read.query_name} --> {bndinfo['chrom']}:{bndinfo['pos']}:{bndinfo['chrom2']}:{bndinfo['pos2']}:{bndinfo['whichread']}:{bndinfo['strands']}", color ='cyan')
         # Since all sequences are always 5' to 3' from BAM/CRAM
