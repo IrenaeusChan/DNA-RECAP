@@ -27,7 +27,21 @@ dna-recap process --help
 
 Activate the environment again when you open a new terminal.
 
-## Run the real-data examples on chr1
+## Run the downloadable examples
+
+The companion release asset `DNA-RECAP-v1.0.0-examples.tar` contains four indexed chr1 CRAMs, an indexed GRCh38 reference, a guide table, and matching VCF, CSV, and TSV inputs derived from real SR007150 cell-line calls. It also includes the expected outputs. The archive is about 1.2 GiB.
+
+After installing DNA-RECAP v1.0.0, extract the archive and run the examples.
+
+```bash
+tar -xf DNA-RECAP-v1.0.0-examples.tar
+cd dna-recap-example
+bash run_examples.sh
+```
+
+The script writes all outputs under `results/`. The provided files supply the inputs for all three commands. See `README.txt` inside the archive for sample provenance.
+
+## Run on lab or user-provided data
 
 Run these commands from the source checkout. Set `REF` to your indexed reference FASTA. The VCF and CRAMs in this walkthrough use hg38 contig names such as `chr1`. For CRAM, use the reference used to encode the alignment. Keep the FASTA index (`.fai`) and each alignment index (`.bai` or `.crai`) alongside their inputs.
 
