@@ -1,0 +1,3 @@
+include examples/guides.chr1.csv
+include examples/prepare_variant_examples.py
+prune examples/chr1-crams

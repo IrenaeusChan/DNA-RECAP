@@ -1,9 +1,17 @@
+from contextlib import ExitStack
+
 import pysam
 import dnarecap.utils.logger as log
 import dnarecap.utils.tools as tools
 from dnarecap.utils.variant import Variant
 
 def indel_scars(variant, fasta):
+    """Classify a single INDEL using the supplied FASTA path."""
+    with pysam.FastaFile(fasta) as refseq:
+        return _indel_scars(variant, refseq)
+
+
+def _indel_scars(variant, refseq):
     """
     Classify microhomology and templated insertions for a given INDEL variant using ScarMapper logic.
     1. For deletions, identify microhomology at the junction.
@@ -11,12 +19,10 @@ def indel_scars(variant, fasta):
     3. Return microhomology sequence and templated insertion sequences (if any).
     4. Adapted from Dennis Simpson ScarMapper: https://pubmed.ncbi.nlm.nih.gov/33963863/ found here: https://github.com/Gaorav-Gupta-Lab/ScarMapper/
     """
-    refseq = pysam.FastaFile(fasta)
     try:
         chrom_length = refseq.get_reference_length(variant.chrom)
     except KeyError:
         log.logit(f"Warning: Chromosome {variant.chrom} not found in reference")
-        refseq.close()
         return "", "", "", None, None
     # Classify INDEL Type and get length
     if len(variant.ref) > 1:
@@ -35,7 +41,6 @@ def indel_scars(variant, fasta):
     # Get the target sequence with bounds checking
     if left_start >= left_end or right_start >= right_end:
         log.logit(f"Warning: Invalid coordinates for variant {variant.chrom}:{variant.pos}")
-        refseq.close()
         return "", "", "", None, None
 
     # Get the target sequence
@@ -158,62 +163,81 @@ def indel_scars(variant, fasta):
             lft_position += 1
             rt_position += 1
 
-    refseq.close()
     return microhomology, lft_template, rt_template, lft_pos_template, rt_pos_template
 
 def run_scarmapper(df, fasta):
     """
     Run ScarMapper to identify microhomology and templated insertions for each INDEL.
     """
-    for it, row in df.iterrows():
-        if row['type'] == 'REF':
-            df.at[it, 'indel_type'] = 'Ref'
-            continue
-        
-        if row['type'] == 'INDEL':
-            indel_string = f"{row['chrom']}:{row['pos']}:{row['ref']}:{row['alt']}"
-            microhomology, lft_templated_ins, rt_templated_ins, lft_pos_templated_ins, rt_pos_templated_ins = indel_scars(Variant.createVariant(indel_string), fasta)
+    df = df.copy()
+    for column in ('mh', 'lft_tmplt', 'rt_tmplt', 'classification', 'indel_type'):
+        if column not in df.columns:
+            df[column] = ''
+    for column in ('lft_tmplt_pos', 'rt_tmplt_pos'):
+        if column not in df.columns:
+            df[column] = None
+        else:
+            df[column] = df[column].astype(object)
 
-            df.at[it,'mh'] = microhomology
-            df.at[it,'lft_tmplt'] = lft_templated_ins
-            df.at[it,'rt_tmplt'] = rt_templated_ins
-            df.at[it,'lft_tmplt_pos'] = lft_pos_templated_ins
-            df.at[it,'rt_tmplt_pos'] = rt_pos_templated_ins
+    scars_by_allele = {}
+    refseq = None
+    with ExitStack() as stack:
+        for it, row in df.iterrows():
+            if row['type'] == 'REF':
+                df.at[it, 'indel_type'] = 'Ref'
+                continue
 
-            # Classify the INDEL
-            if len(row['ref']) > 1 and len(row['alt']) > 1:
-                indel_type = "Complex"
-                indel_size = 100
-            elif len(row['ref']) > 1 and len(row['alt']) == 1:
-                indel_type = "Del"
-                indel_size = len(row['ref']) - 1
-            elif len(row['ref']) == 1 and len(row['alt']) > 1:
-                indel_type = "Ins"
-                indel_size = len(row['alt']) - 1
+            if row['type'] == 'INDEL':
+                allele = f"{row['chrom']}:{row['pos']}:{row['ref']}:{row['alt']}"
+                if allele not in scars_by_allele:
+                    if refseq is None:
+                        refseq = stack.enter_context(pysam.FastaFile(fasta))
+                    scars_by_allele[allele] = _indel_scars(Variant.createVariant(allele), refseq)
+                (
+                    microhomology, lft_templated_ins, rt_templated_ins,
+                    lft_pos_templated_ins, rt_pos_templated_ins,
+                ) = scars_by_allele[allele]
 
-            # Classify the INDEL
-            df.at[it, 'indel_type'] = indel_type
-            df.at[it, 'classification'] = classify_indel(indel_type,indel_size,microhomology,lft_templated_ins,rt_templated_ins)
-        
-        elif row['type'] == 'BND':
-            indel_string = f"{row['chrom']}:{row['pos']}:{row['chrom2']}:{row['pos2']}:{row['strands']}"
-            indel_type = "Fusion"
-            microhomology = row['mh'] if 'mh' in row else ''
+                df.at[it,'mh'] = microhomology
+                df.at[it,'lft_tmplt'] = lft_templated_ins
+                df.at[it,'rt_tmplt'] = rt_templated_ins
+                df.at[it,'lft_tmplt_pos'] = lft_pos_templated_ins
+                df.at[it,'rt_tmplt_pos'] = rt_pos_templated_ins
 
-            # Classify the INDEL
-            df.at[it, 'indel_type'] = indel_type
-            df.at[it, 'classification'] = classify_indel(indel_type,0,microhomology,"","")
+                # Classify the INDEL
+                if len(row['ref']) > 1 and len(row['alt']) > 1:
+                    indel_type = "Complex"
+                    indel_size = 100
+                elif len(row['ref']) > 1 and len(row['alt']) == 1:
+                    indel_type = "Del"
+                    indel_size = len(row['ref']) - 1
+                elif len(row['ref']) == 1 and len(row['alt']) > 1:
+                    indel_type = "Ins"
+                    indel_size = len(row['alt']) - 1
 
-        elif row['type'] == 'SNV':
-            df.at[it, 'mh'] = ''
-            df.at[it, 'lft_tmplt'] = ''
-            df.at[it, 'rt_tmplt'] = ''
-            df.at[it, 'lft_tmplt_pos'] = None
-            df.at[it, 'rt_tmplt_pos'] = None
-            df.at[it, 'indel_type'] = ''
-            df.at[it, 'classification'] = ''
+                # Classify the INDEL
+                df.at[it, 'indel_type'] = indel_type
+                df.at[it, 'classification'] = classify_indel(indel_type,indel_size,microhomology,lft_templated_ins,rt_templated_ins)
 
-    return df.copy()
+            elif row['type'] == 'BND':
+                indel_string = f"{row['chrom']}:{row['pos']}:{row['chrom2']}:{row['pos2']}:{row['strands']}"
+                indel_type = "Fusion"
+                microhomology = row['mh'] if 'mh' in row else ''
+
+                # Classify the INDEL
+                df.at[it, 'indel_type'] = indel_type
+                df.at[it, 'classification'] = classify_indel(indel_type,0,microhomology,"","")
+
+            elif row['type'] == 'SNV':
+                df.at[it, 'mh'] = ''
+                df.at[it, 'lft_tmplt'] = ''
+                df.at[it, 'rt_tmplt'] = ''
+                df.at[it, 'lft_tmplt_pos'] = None
+                df.at[it, 'rt_tmplt_pos'] = None
+                df.at[it, 'indel_type'] = ''
+                df.at[it, 'classification'] = ''
+
+    return df
 
 def classify_indel(indel_type, indel_size, microhomology, lft_template, rt_template):
     if indel_type == "Del":
